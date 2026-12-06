@@ -16,6 +16,14 @@
 ;;; symbolic conditionals, …) we fall back to subst + float per cell
 ;;; so the call still produces a correct ndarray, just slower.
 ;;;
+;;; The compiled function differs from subst + float at some points:
+;;; by default it takes the real part of a complex value, so sqrt(-1.0)
+;;; came out 0.0, and it returns T where evaluation fails (a pole,
+;;; log(0)), which the hot loops then failed on as a non-double.  So
+;;; they run with *plot-realpart* off and send any cell that doesn't come
+;;; back as a double to subst + float, which gives Maxima's own value or
+;;; NaN.
+;;;
 ;;; Supports 1D, 2D, and 3D grids.  Higher dimensions error; can be
 ;;; added later — the loop nest just gets longer.
 
@@ -105,6 +113,16 @@
         fun)
     (error () nil)))
 
+;;; A cell of the compiled path: FORM's value when it is a double,
+;;; otherwise (T for a failed evaluation, NIL for a complex value with
+;;; *plot-realpart* off) the cell's value by subst + float.
+(defmacro compile-grid-cell (form expr vars &rest vals)
+  (let ((r (gensym "R")))
+    `(let ((,r ,form))
+       (if (typep ,r 'double-float)
+           ,r
+           (compile-grid-eval-cell ,expr ,vars (list ,@vals))))))
+
 ;;; ----------------------------------------------------------------
 ;;; Hot loops — one per supported dimensionality.
 ;;;
@@ -115,16 +133,17 @@
 ;;; the gap growing for cheaper expressions and shrinking for more
 ;;; expensive ones (where the lambda call dominates anyway).
 
-(defun compile-grid-fill-1d (tensor fn axes)
+(defun compile-grid-fill-1d (tensor fn axes expr vars)
   (declare (optimize (speed 3) (safety 1)))
   (let ((vs0     (first axes))
         (storage (numerics-tensor-storage tensor)))
     (declare (type (simple-array double-float (*)) vs0 storage))
     (dotimes (i (length vs0))
       (setf (aref storage i)
-            (the double-float (funcall fn (aref vs0 i)))))))
+            (the double-float
+                 (compile-grid-cell (funcall fn (aref vs0 i)) expr vars (aref vs0 i)))))))
 
-(defun compile-grid-fill-2d (tensor fn axes)
+(defun compile-grid-fill-2d (tensor fn axes expr vars)
   (declare (optimize (speed 3) (safety 1)))
   (let* ((vs0     (first axes))
          (vs1     (second axes))
@@ -138,9 +157,10 @@
         (declare (type double-float xj))
         (dotimes (i n0)
           (setf (aref storage (the fixnum (+ i col-base)))
-                (the double-float (funcall fn (aref vs0 i) xj))))))))
+                (the double-float
+                     (compile-grid-cell (funcall fn (aref vs0 i) xj) expr vars (aref vs0 i) xj))))))))
 
-(defun compile-grid-fill-3d (tensor fn axes)
+(defun compile-grid-fill-3d (tensor fn axes expr vars)
   (declare (optimize (speed 3) (safety 1)))
   (let* ((vs0     (first axes))
          (vs1     (second axes))
@@ -162,7 +182,8 @@
             (dotimes (i n0)
               (setf (aref storage (the fixnum (+ i col-base)))
                     (the double-float
-                         (funcall fn (aref vs0 i) yj zk))))))))))
+                         (compile-grid-cell (funcall fn (aref vs0 i) yj zk)
+                                            expr vars (aref vs0 i) yj zk))))))))))
 
 ;;; ----------------------------------------------------------------
 ;;; Fallback path: per-cell subst + float
@@ -246,7 +267,8 @@
    When coerce-float-fun cannot compile EXPR (some special
    functions, symbolic conditionals, user-defined Maxima functions
    without an mexpr property), falls back to per-cell subst+float.
-   The result shape is the same; non-evaluable cells become NaN.
+   The result shape is the same.  A cell with no real value (a pole,
+   log(0), a complex number) is NaN on either path.
 
    Supports up to 3 grid dimensions in this version."
   (let* ((spec-list (compile-grid-parse-specs specs))
@@ -261,10 +283,14 @@
     (when (> dim 3)
       (merror "compile_grid: only 1D, 2D, 3D grids supported in v0.1; got ~A dims"
               dim))
-    (cond
-      (fn (case dim
-            (1 (compile-grid-fill-1d tensor fn axes))
-            (2 (compile-grid-fill-2d tensor fn axes))
-            (3 (compile-grid-fill-3d tensor fn axes))))
-      (t (compile-grid-fill-fallback tensor expr vars axes)))
+    ;; No real parts of complex values, and no error message for each
+    ;; cell that can't be evaluated: those cells are NaN.
+    (let ((*plot-realpart* nil)
+          ($errormsg nil))
+      (cond
+        (fn (case dim
+              (1 (compile-grid-fill-1d tensor fn axes expr vars))
+              (2 (compile-grid-fill-2d tensor fn axes expr vars))
+              (3 (compile-grid-fill-3d tensor fn axes expr vars))))
+        (t (compile-grid-fill-fallback tensor expr vars axes))))
     (numerics-wrap (numerics:make-ndarray tensor))))
