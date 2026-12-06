@@ -72,3 +72,29 @@ errcatch(compile_grid(a+b+c+d,
                       [[a, 0, 1, 2], [b, 0, 1, 2],
                        [c, 0, 1, 2], [d, 0, 1, 2]]));
 [];
+
+/* === 10. Cells with no real value are NaN on the compiled path === */
+
+/* The compiled path used to take the real part of a complex value
+   (sqrt(-1.0) came out 0.0) and fail with "The value T is not of type
+   DOUBLE-FLOAT" at a pole or log(0).  Such cells are NaN now, as on the
+   subst+float path, and every other cell keeps its value. */
+(load("./tests/nan_cells.lisp"), true);
+true;
+
+nan_cells(np_to_list(compile_grid(sqrt(x), [[x, -1, 1, 5]])));
+[nan, nan, 0.0, 0.7071067811865476, 1.0];
+
+nan_cells(np_to_list(compile_grid(1/x, [[x, -1, 1, 5]])));
+[-1.0, -2.0, nan, 2.0, 1.0];
+
+nan_cells(np_to_list(compile_grid(log(x), [[x, -1, 1, 5]])));
+[nan, nan, nan, -0.6931471805599453, 0.0];
+
+nan_cells(args(np_to_matrix(compile_grid(log(x - k), [[k, 0.5, 2, 2], [x, 0, 1, 3]]))));
+[[nan, nan, -0.6931471805599453], [nan, nan, nan]];
+
+/* cells keep Maxima's own real values: x^(1/3) of a negative x is the
+   real cube root, not NaN */
+nan_cells(np_to_list(compile_grid(x^(1/3), [[x, -8, 8, 3]])));
+[-2.0, 0.0, 2.0];
